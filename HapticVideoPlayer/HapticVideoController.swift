@@ -243,20 +243,20 @@ final class HapticVideoController: NSObject, ObservableObject {
 
             let startIndex = Int(segmentStart * rate)
             let endIndex = min(Int(segmentEnd * rate) + 1, intensities.count)
-            var controlPoints: [CHHapticParameterCurveControlPoint] = []
+            var controlPoints: [CHHapticParameterCurve.ControlPoint] = []
 
             if endIndex > startIndex {
                 for i in startIndex..<endIndex {
                     let t = min(Double(i) / rate - segmentStart, eventDuration)
-                    controlPoints.append(CHHapticParameterCurveControlPoint(relativeTime: t, value: intensities[i]))
+                    controlPoints.append(CHHapticParameterCurve.ControlPoint(relativeTime: t, value: intensities[i]))
                 }
             }
 
             if controlPoints.count < 2 {
                 let v = controlPoints.last?.value ?? 0
                 controlPoints = [
-                    CHHapticParameterCurveControlPoint(relativeTime: 0, value: v),
-                    CHHapticParameterCurveControlPoint(relativeTime: eventDuration, value: v)
+                    CHHapticParameterCurve.ControlPoint(relativeTime: 0, value: v),
+                    CHHapticParameterCurve.ControlPoint(relativeTime: eventDuration, value: v)
                 ]
             }
 

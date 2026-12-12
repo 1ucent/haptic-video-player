@@ -5,8 +5,8 @@ import AVFoundation
 import PhotosUI
 import CoreHaptics
 
-/// Loads a video, analyzes its audio offline into an amplitude envelope, and
-/// plays a matching Core Haptics pattern alongside the muted video.
+/// Loads a video, analyzes its audio offline into amplitude + pitch envelopes,
+/// and plays a matching Core Haptics pattern alongside the muted video.
 final class HapticVideoController: NSObject, ObservableObject {
 
     @Published private(set) var isLoaded = false
@@ -162,15 +162,17 @@ final class HapticVideoController: NSObject, ObservableObject {
         }
 
         var intensities: [Float] = []
+        var sharpnesses: [Float] = []
         intensities.reserveCapacity(Int(duration * envelopeRate) + 4)
+        sharpnesses.reserveCapacity(Int(duration * envelopeRate) + 4)
 
         while file.framePosition < totalFrames {
             let remaining = totalFrames - file.framePosition
             let framesToRead = AVAudioFrameCount(min(Int64(windowFrames), remaining))
             try file.read(into: buffer, frameCount: framesToRead)
-            let rms = Self.rms(of: buffer)
-            let intensity = min(max(rms * sensitivity, 0), 1)
-            intensities.append(intensity)
+            let a = Self.analyze(buffer, sampleRate: sampleRate)
+            intensities.append(min(max(a.rms * sensitivity, 0), 1))
+            sharpnesses.append(a.sharpness)
         }
 
         if intensities.isEmpty {
@@ -178,49 +180,87 @@ final class HapticVideoController: NSObject, ObservableObject {
                           userInfo: [NSLocalizedDescriptionKey: "Could not read audio samples"])
         }
 
-        return try Self.makePattern(intensities: intensities, duration: duration, rate: envelopeRate)
+        return try Self.makePattern(intensities: intensities, sharpnesses: sharpnesses,
+                                    duration: duration, rate: envelopeRate)
     }
 
-    private static func rms(of buffer: AVAudioPCMBuffer) -> Float {
+    /// Returns RMS amplitude and a 0...1 sharpness that follows pitch:
+    /// low tones → near 0 (slow/round vibration), high tones → near 1 (fast/sharp).
+    private static func analyze(_ buffer: AVAudioPCMBuffer, sampleRate: Double) -> (rms: Float, sharpness: Float) {
         let frameLength = Int(buffer.frameLength)
-        guard frameLength > 0 else { return 0 }
+        guard frameLength > 1 else { return (0, 0) }
         let channelCount = Int(buffer.format.channelCount)
 
         var sumSquares: Double = 0
+        var diffSquares: Double = 0
 
-        if let channelData = buffer.floatChannelData {
+        if let data = buffer.floatChannelData {
             for ch in 0..<channelCount {
-                let samples = channelData[ch]
+                let samples = data[ch]
+                var prev = Double(samples[0])
                 for i in 0..<frameLength {
                     let s = Double(samples[i])
                     sumSquares += s * s
+                    if i > 0 {
+                        let d = s - prev
+                        diffSquares += d * d
+                        prev = s
+                    }
                 }
             }
         } else if let data = buffer.int16ChannelData {
             for ch in 0..<channelCount {
                 let samples = data[ch]
+                var prev = Double(samples[0]) / 32768.0
                 for i in 0..<frameLength {
                     let s = Double(samples[i]) / 32768.0
                     sumSquares += s * s
+                    if i > 0 {
+                        let d = s - prev
+                        diffSquares += d * d
+                        prev = s
+                    }
                 }
             }
         } else if let data = buffer.int32ChannelData {
             for ch in 0..<channelCount {
                 let samples = data[ch]
+                var prev = Double(samples[0]) / 2147483648.0
                 for i in 0..<frameLength {
                     let s = Double(samples[i]) / 2147483648.0
                     sumSquares += s * s
+                    if i > 0 {
+                        let d = s - prev
+                        diffSquares += d * d
+                        prev = s
+                    }
                 }
             }
         } else {
-            return 0
+            return (0, 0)
         }
 
         let count = Double(frameLength * channelCount)
-        return Float(sqrt(sumSquares / count))
+        let rms = Float(sqrt(sumSquares / count))
+
+        // brightness ≈ sin(π·f/fs) for a pure tone → estimate dominant frequency
+        let brightness = sqrt(diffSquares / max(sumSquares * 4.0, 1e-12))
+        let freqHz = asin(min(max(brightness, 0), 1)) * sampleRate / .pi
+        let sharpness = frequencyToSharpness(freqHz)
+
+        return (rms, sharpness)
     }
 
-    private static func makePattern(intensities: [Float], duration: TimeInterval, rate: Double) throws -> CHHapticPattern {
+    /// Maps a dominant frequency (Hz) to haptic sharpness on a log scale
+    /// (60 Hz bass → 0, 6000 Hz treble → 1).
+    private static func frequencyToSharpness(_ hz: Double) -> Float {
+        let lo = 60.0, hi = 6000.0
+        let clamped = min(max(hz, lo), hi)
+        let t = (log(clamped) - log(lo)) / (log(hi) - log(lo))
+        return Float(t)
+    }
+    private static func makePattern(intensities: [Float], sharpnesses: [Float],
+                                    duration: TimeInterval, rate: Double) throws -> CHHapticPattern {
         let segmentDuration: TimeInterval = 30
         let intensityParam = CHHapticEventParameter(parameterID: .hapticIntensity, value: 1.0)
         let sharpnessParam = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.5)
@@ -243,33 +283,41 @@ final class HapticVideoController: NSObject, ObservableObject {
 
             let startIndex = Int(segmentStart * rate)
             let endIndex = min(Int(segmentEnd * rate) + 1, intensities.count)
-            var controlPoints: [CHHapticParameterCurve.ControlPoint] = []
 
-            if endIndex > startIndex {
-                for i in startIndex..<endIndex {
-                    let t = min(Double(i) / rate - segmentStart, eventDuration)
-                    controlPoints.append(CHHapticParameterCurve.ControlPoint(relativeTime: t, value: intensities[i]))
-                }
-            }
+            let intensityPoints = Self.controlPoints(intensities, startIndex: startIndex, endIndex: endIndex,
+                                                     rate: rate, segmentStart: segmentStart, eventDuration: eventDuration)
+            let sharpnessPoints = Self.controlPoints(sharpnesses, startIndex: startIndex, endIndex: endIndex,
+                                                     rate: rate, segmentStart: segmentStart, eventDuration: eventDuration)
 
-            if controlPoints.count < 2 {
-                let v = controlPoints.last?.value ?? 0
-                controlPoints = [
-                    CHHapticParameterCurve.ControlPoint(relativeTime: 0, value: v),
-                    CHHapticParameterCurve.ControlPoint(relativeTime: eventDuration, value: v)
-                ]
-            }
-
-            let curve = CHHapticParameterCurve(
-                parameterID: .hapticIntensityControl,
-                controlPoints: controlPoints,
-                relativeTime: segmentStart
-            )
-            curves.append(curve)
+            curves.append(CHHapticParameterCurve(parameterID: .hapticIntensityControl,
+                                                 controlPoints: intensityPoints,
+                                                 relativeTime: segmentStart))
+            curves.append(CHHapticParameterCurve(parameterID: .hapticSharpnessControl,
+                                                 controlPoints: sharpnessPoints,
+                                                 relativeTime: segmentStart))
 
             segmentStart = segmentEnd
         }
 
         return try CHHapticPattern(events: events, parameterCurves: curves)
+    }
+
+    private static func controlPoints(_ values: [Float], startIndex: Int, endIndex: Int,
+                                      rate: Double, segmentStart: TimeInterval, eventDuration: TimeInterval) -> [CHHapticParameterCurve.ControlPoint] {
+        var points: [CHHapticParameterCurve.ControlPoint] = []
+        if endIndex > startIndex {
+            for i in startIndex..<endIndex {
+                let t = min(Double(i) / rate - segmentStart, eventDuration)
+                points.append(CHHapticParameterCurve.ControlPoint(relativeTime: t, value: values[i]))
+            }
+        }
+        if points.count < 2 {
+            let v = points.last?.value ?? 0
+            points = [
+                CHHapticParameterCurve.ControlPoint(relativeTime: 0, value: v),
+                CHHapticParameterCurve.ControlPoint(relativeTime: eventDuration, value: v)
+            ]
+        }
+        return points
     }
 }
